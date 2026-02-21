@@ -26,48 +26,67 @@ def genomic_upset(options, label_names):
     input_files = options.input
     output = options.output
 
+    bed_cache = [BedTool(f) for f in options.input]
+
+
     kwargs = hlp.map_bedtools_options(options.bedtools_options)
 
     N = len(input_files)
-    
-    # Generate a truth table of intersections to calculate 
-    truth_table = [x for x in itertools.product("01", repeat=N)][1:]
 
+    # Build a non-redundant union of all input intervals so that every
+    # genomic locus is counted exactly once (merge-then-count approach).
+    # This ensures symmetric counts: unlike anchoring on ones[0], the result
+    # is independent of set ordering.
+    union = bed_cache[0]
+    for bed in bed_cache[1:]:
+        union = union.cat(bed, postmerge=False)
+    union = union.sort().merge()
+
+    # Assign every union interval an integer bitmask (bit j = overlaps set j).
+    # This requires exactly N bedtools intersect calls instead of O(2^N * N),
+    # and produces far fewer temp files (reducing cleanup overhead).
+    union_intervals = [(iv.chrom, iv.start, iv.end) for iv in union]
+    coord_to_idx = {iv: i for i, iv in enumerate(union_intervals)}
+    membership = [0] * len(union_intervals)
+
+    for j, bed in enumerate(bed_cache):
+        for iv in union.intersect(bed, u=True, **kwargs):
+            idx = coord_to_idx[(iv.chrom, iv.start, iv.end)]
+            membership[idx] |= (1 << j)
+
+    # Count intervals per exclusive combination and build the weights dict.
+    from collections import Counter, defaultdict
+    counts = Counter(membership)
     weights = {}
+    for mask, count in counts.items():
+        if mask == 0:
+            continue
+        key = ''.join('1' if (mask >> j) & 1 else '0' for j in range(N))
+        weights[key] = count
 
-    for t in truth_table:
-        ones = [BedTool(input_files[i]) for i in range(N) if t[i] =='1']
-        zeros = [BedTool(input_files[i]) for i in range(N) if t[i] =='0']
-        #report those entries in set A which do ovelap with other sets
-        x = ones[0]
-        if len(ones) > 1:
-            for bed in ones[1:]:
-                x = x.intersect(bed, u=True, **kwargs)
-        #report those entries in set A which doesn't ovelap with other sets
-        if len(zeros) > 0:
-            #y = zeros[0]
-            for bed in zeros[0:]:
-                x = x.intersect(bed, v=True, **kwargs)
-        X = (x).count()
-        weights[''.join(t)] = X
-        
-        #save the intersected results
-        if options.saveoverlaps:
-            if X >= options.overlapthresh:
-                file_name = ''
-                name_itr = 0
-                for name in t:
-                    if name == '1':
-                        file_name += '_'+label_names[name_itr]
-                    name_itr +=1
-                file_name = ''.join(t)+file_name
-                hlp.create_dir(output+'/sets')
-                x.moveto(output+'/sets/'+file_name+'.bed')
-        
-        #delete all temp files
-        helpers.cleanup()
+    # Save overlapping regions per combination if requested.
+    if options.saveoverlaps:
+        intervals_by_key = defaultdict(list)
+        for i, mask in enumerate(membership):
+            if mask == 0:
+                continue
+            key = ''.join('1' if (mask >> j) & 1 else '0' for j in range(N))
+            intervals_by_key[key].append(union_intervals[i])
 
-    return(weights)
+        for key, intervals in intervals_by_key.items():
+            if len(intervals) >= options.overlapthresh:
+                file_name = ''.join(
+                    '_' + label_names[j] for j, b in enumerate(key) if b == '1'
+                )
+                file_name = key + file_name
+                hlp.create_dir(f"{output}/sets")
+                with open(f"{output}/sets/{file_name}.bed", 'w') as f:
+                    for chrom, start, end in intervals:
+                        f.write(f"{chrom}\t{start}\t{end}\n")
+
+    helpers.cleanup()
+
+    return weights
 
 def list_upset(options, label_names):
     '''
@@ -173,7 +192,7 @@ def create_r_script(labels, names, options):
 
     #options.shiny = True
     #If shiny output
-    if options.showshiny == False:
+    if not options.showshiny:
 
         shiny_import =  options.output+'/'+str(options.project)+'_'+options.command+'_combinations.txt'
         shiny_file = open(shiny_import, 'w')
@@ -190,12 +209,12 @@ def create_r_script(labels, names, options):
     #if options.ninter == 0:
     #    options.ninter = "NA"
 
-    if options.showzero == False:
+    if not options.showzero:
         options.showzero = 'NULL'
     else:
         options.showzero = "'on'"
 
-    temp_f.write('upset(fromExpression(expressionInput), nsets='+str(len(key))+', nintersects='+str(options.ninter)+', show.numbers="'+str(options.showsize)+'", main.bar.color="'+options.mbcolor+'", sets.bar.color="'+options.sbcolor+'", empty.intersections='+str(options.showzero)+', order.by = "'+options.order+'", number.angles = 0, mainbar.y.label ="'+options.mblabel+'", sets.x.label ="'+options.sxlabel+'")\n')
+    temp_f.write('upset(fromExpression(expressionInput), nsets='+str(len(names))+', nintersects='+str(options.ninter)+', show.numbers="'+str(options.showsize)+'", main.bar.color="'+options.mbcolor+'", sets.bar.color="'+options.sbcolor+'", empty.intersections='+str(options.showzero)+', order.by = "'+options.order+'", number.angles = 0, mainbar.y.label ="'+options.mblabel+'", sets.x.label ="'+options.sxlabel+'")\n')
     temp_f.write('invisible(dev.off())\n')
 
     #print temp_f.read()
@@ -204,7 +223,7 @@ def create_r_script(labels, names, options):
     cmd = temp_f.name
     temp_f.close()
 
-    if options.scriptonly == False:
+    if not options.scriptonly:
         os.system('chmod +x '+cmd)
         os.system(cmd)
         print('\nYou are done! Please check your results @ '+options.output+'. \nThank you for using Intervene!\n')
@@ -245,7 +264,7 @@ def draw_genomic(labels, names, output, fig_type):
     #print temp_f.read()
     #print temp_f.name
     temp_f.close()
-    cmd = 'upset_plot_intervene.R %s %s %s %s %s ' % ('genomic',len(key),temp_f.name, output, fig_type)
+    cmd = 'upset_plot_intervene.R %s %s %s %s %s ' % ('genomic',len(names),temp_f.name, output, fig_type)
     os.system(cmd)
     sys.exit(0)
 
